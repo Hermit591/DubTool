@@ -14,6 +14,17 @@ DEFAULT = {
 
     "tts_engine": "edge-tts",              # edge-tts | local-vits（由 voice 自动决定）
     "voice": "edge:zh-CN-YunxiNeural",      # 统一音色 ID：edge:<名> 或 local:<sid>
+
+    # —— 多人配音（轮流对话，最多 4 个角色 A/B/C/D）——
+    "multi_voice": False,                  # 关=单人（原行为）；开=按 speaker 分组分别配音
+    "speaker_mode": "manual",              # manual=手动 [A]/[B] 标注；auto=自动识别（见 core/diarize.py 路牌，未接入）
+    "speaker_voices": {                    # 每个角色独立音色，可跨引擎：edge:<名> / local:<sid>
+        "A": "edge:zh-CN-YunxiNeural",     # 男声 · 温和
+        "B": "edge:zh-CN-XiaoxiaoNeural",  # 女声 · 温柔知性
+        "C": "edge:zh-CN-YunjianNeural",   # 男声 · 沉稳浑厚
+        "D": "edge:zh-CN-XiaoyiNeural",    # 女声 · 甜美
+    },
+
     "edge_voice": "zh-CN-YunxiNeural",      # 温和男声
     "edge_rate": "-4%",
     "edge_pitch": "-2Hz",
@@ -44,7 +55,7 @@ DEFAULT = {
 
     "sensevoice_dir": os.path.join(ROOT, "models", "sensevoice"),
     "aishell3_dir": os.path.join(ROOT, "models", "aishell3"),
-    "ffmpeg": "ffmpeg",        # 走 PATH；装了带完整路径的可在 config.json 覆盖
+    "ffmpeg": "ffmpeg",
     "python": sys.executable,
     "sample_rate": 48000,
     "video_bitrate": "192k",

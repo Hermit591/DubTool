@@ -155,7 +155,7 @@ def spectral_metrics(y, sr):
 
 def build_track_blocks(blocks, total_duration, sr_out, log=print,
                        tone_match=True, tone_strength=0.85, loudness_match=True,
-                       output_peak=0.95):
+                       output_peak=0.95, peak_limit=True):
     """句子连续块铺轨：每句一个完整波形块，从 start 起铺 native 秒。
 
     与 build_track 的本质区别：不按段切分、不 fit_exact 二次裁剪/补零。
@@ -205,10 +205,13 @@ def build_track_blocks(blocks, total_duration, sr_out, log=print,
                        "voice_end": ve, "text": b["text"],
                        "target": round(n / sr_out, 4), "samples": n,
                        "native": b["native"], "adjust_pct": b["adjust_pct"],
-                       "tone": spectral_metrics(y, sr_out)})
+                       "tone": spectral_metrics(y, sr_out),
+                       "speaker": b.get("speaker", "A")})
 
+    # 多人模式：各角色单独铺轨、最后统一限幅一次，所以分角色时关掉峰值归一，
+    # 避免每个角色各自拉到 0.95 再叠加导致削波。
     peak = float(np.max(np.abs(track)))
-    if peak > 1e-6:
+    if peak_limit and peak > 1e-6:
         track *= float(output_peak) / peak
 
     if log and before and after:

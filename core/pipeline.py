@@ -8,7 +8,7 @@ import json
 import shutil
 import numpy as np
 
-from . import extract, vad, asr, tts, align, mux, voices, pace, pron, sentence
+from . import extract, vad, asr, tts, align, mux, voices, pace, pron, sentence, speakers, diarize
 from .config import resolve_ffmpeg
 
 
@@ -96,6 +96,23 @@ def run(cfg, log=print, progress=lambda pct, msg: None, cancel=lambda: False):
         if reuse_timeline:
             ck(38, "[时间轴] 已完全以你改过的文件为准（不自动重排、无需 locked）")
 
+    # ---- 多人角色标注（轮流对话）----
+    multi = speakers.multi_enabled(cfg)
+    role_counts = {}
+    if multi:
+        if str(cfg.get("speaker_mode", "manual")).lower() == "auto":
+            # 自动识别：core/diarize.py 是路牌，未接入会抛清晰异常，不静默降级。
+            try:
+                role_counts = diarize.assign_by_audio(
+                    os.path.join(work, "audio.wav"), segs,
+                    n_roles=4, log=log)
+            except diarize.DiarizationError as e:
+                raise RuntimeError(str(e))
+        # 手动标注归一化（解析 [A]/[B] 前缀 + speaker 字段；自动结果只补未标注段）
+        role_counts = speakers.normalize(segs, log=log)
+        used = [r for r in speakers.ROLES if role_counts.get(r, 0)]
+        ck(39, f"     多人模式：{len(used)} 个角色（{'/'.join(used)}），每段可用 [A]/[B] 前缀指定")
+
     ck(40, f"[4/6] 合成语音（{cfg['tts_engine']}）…")
     engine = tts.make_engine(cfg, ffmpeg)
     # 多音字校准：合成用「读音文本」，字幕/时间轴仍用原字
@@ -112,12 +129,46 @@ def run(cfg, log=print, progress=lambda pct, msg: None, cancel=lambda: False):
     sent_texts = ["".join(texts[i] for i in groups[g]) for g in order]
     if cancel():
         raise Cancelled()
-    sent_audios = engine.synth_batch(sent_texts, log=log)
-    if cancel():
-        raise Cancelled()
+
+    if not multi:
+        # —— 单人（原行为，一行未改）——
+        sent_audios = engine.synth_batch(sent_texts, log=log)
+        engines_list, global_next = None, None
+    else:
+        # —— 多人：每句归属一个角色，每个角色用自己的音色/引擎合成 ——
+        sent_roles = [segs[groups[g][0]].get("speaker", "A") for g in order]
+        # 全局下一句起点：按全片时间排序的 group 顺序（order 本身即时间序），
+        # 不分角色。这样不同角色的句子也会互相留出间隔，不会重叠。
+        global_next = []
+        for k in range(len(order)):
+            nxt = (float(segs[groups[order[k + 1]][0]]["start"])
+                   if k + 1 < len(order) else float(total))
+            global_next.append(nxt)
+
+        engine_by_role = {}
+        for role in sorted(set(sent_roles)):
+            vid = speakers.voice_for(cfg, role)
+            cfg_r = voices.apply(cfg, vid)
+            engine_by_role[role] = tts.make_engine(cfg_r, ffmpeg)
+            log(f"     {role} 音色：{vid}（{engine_by_role[role].__class__.__name__}）")
+        # 按角色批量合成各自句子，再按全局顺序放回。
+        sent_audios = [None] * len(order)
+        for role, eng_r in engine_by_role.items():
+            idxs = [k for k, r in enumerate(sent_roles) if r == role]
+            got = eng_r.synth_batch([sent_texts[k] for k in idxs], log=log)
+            for k, a in zip(idxs, got):
+                sent_audios[k] = a
+        engines_list = [engine_by_role[r] for r in sent_roles]
+        if cancel():
+            raise Cancelled()
+
     blocks, retune = sentence.plan(
         segs, order, groups, sent_audios, sent_texts, engine, total, log=log,
-        max_adjust=float(cfg.get("sentence_max_adjust", 0.15)))
+        max_adjust=float(cfg.get("sentence_max_adjust", 0.15)),
+        engines=engines_list, global_next=global_next)
+    if multi:
+        for b, role in zip(blocks, [segs[groups[g][0]].get("speaker", "A") for g in order]):
+            b["speaker"] = role
     ck(62, f"     句子级定长完成：{len(retune)} 句，整块连续铺轨、句内不切分")
 
     # 字幕/时间轴只展示原字：去掉行内读音标注（合成已用 fix 后的文本）
@@ -152,12 +203,31 @@ def run(cfg, log=print, progress=lambda pct, msg: None, cancel=lambda: False):
     srt = srt_new
 
     ck(70, "[5/6] 整块连续铺轨 + 音色一致化…")
-    track, report = align.build_track_blocks(
-        blocks, total, sr_out, log=log,
-        tone_match=bool(cfg.get("tone_match", True)),
-        tone_strength=float(cfg.get("tone_strength", 0.85)),
-        loudness_match=bool(cfg.get("loudness_match", True)),
-        output_peak=float(cfg.get("output_peak", 0.89)))
+    tone_kw = dict(tone_match=bool(cfg.get("tone_match", True)),
+                   tone_strength=float(cfg.get("tone_strength", 0.85)),
+                   loudness_match=bool(cfg.get("loudness_match", True)),
+                   output_peak=float(cfg.get("output_peak", 0.89)))
+    role_tracks = {}
+    if not multi:
+        track, report = align.build_track_blocks(blocks, total, sr_out, log=log, **tone_kw)
+    else:
+        # 各角色单独铺一条轨（音色一致化在角色内部做，男女声不会被拉成同一个音色），
+        # 再叠加成总轨；最后统一限幅一次，避免各自 0.95 相加削波。
+        import numpy as _np
+        track = _np.zeros(int(round(total * sr_out)), dtype=_np.float32)
+        report = []
+        for role in sorted(set(b.get("speaker", "A") for b in blocks)):
+            rb = [b for b in blocks if b.get("speaker", "A") == role]
+            rt, rr = align.build_track_blocks(rb, total, sr_out, log=None,
+                                              peak_limit=False, **tone_kw)
+            role_tracks[role] = rt
+            report.extend(rr)
+            track += rt
+        pk = float(_np.max(_np.abs(track)))
+        if pk > 1e-6:
+            track *= float(cfg.get("output_peak", 0.89)) / pk
+        log(f"     多人叠加：{len(role_tracks)} 条角色轨 → 总轨，统一限幅 {pk:.3f}→"
+            f"{float(cfg.get('output_peak', 0.89)):.3f}")
     wav_path = os.path.join(work, "dub_48k.wav")
     mux.write_wav(track, sr_out, wav_path)
 
@@ -171,9 +241,16 @@ def run(cfg, log=print, progress=lambda pct, msg: None, cancel=lambda: False):
         log("     输入没有视频流，直接交付配音音轨")
     stem = os.path.splitext(os.path.basename(out))[0]
     base = os.path.dirname(out)
-    srt_path = mux.write_srt(srt, os.path.join(base, stem + "_台词.srt"))
+    # 字幕带角色前缀（单人模式不加，保持原样）
+    srt_out = speakers.srt_with_role(srt, segs) if multi else srt
+    srt_path = mux.write_srt(srt_out, os.path.join(base, stem + "_台词.srt"))
     verify = mux.verify(track, sr_out, segs, total, blocks=blocks)
+    role_voices = ({r: speakers.voice_for(cfg, r)
+                    for r in sorted(set(b.get("speaker", "A") for b in blocks))}
+                   if multi else {})
     mux.write_report({"tts_engine": cfg["tts_engine"], "asr_engine": cfg["asr_engine"],
+                      "multi_voice": multi, "speaker_mode": cfg.get("speaker_mode", "manual"),
+                      "role_voices": role_voices, "role_counts": role_counts,
                       "pace_balance": bool(cfg.get("pace_balance", True)),
                       "tone_match": bool(cfg.get("tone_match", True)),
                       "tone_strength": float(cfg.get("tone_strength", 0.85)),
@@ -181,8 +258,38 @@ def run(cfg, log=print, progress=lambda pct, msg: None, cancel=lambda: False):
                       "verify": verify, "segments": report},
                      os.path.join(base, stem + "_校验报告.json"))
     with open(os.path.join(base, stem + "_时间轴.json"), "w", encoding="utf-8") as f:
-        json.dump({"duration": total, "segments": segs, "srt": srt}, f,
+        json.dump({"duration": total, "segments": segs, "srt": srt_out}, f,
                   ensure_ascii=False, indent=2)
+
+    # —— 多人：每个角色导出独立时间轴 JSON + 独立试听 ——
+    export_paths = {"roles": {}}
+    if multi:
+        import subprocess
+        for role in sorted(role_tracks):
+            rsegs = [dict(sg) for sg in segs if sg.get("speaker") == role]
+            # 该角色字幕：只保留属于它的句子组（srt 与 group 一一对应）
+            rsrt = []
+            for k, g in enumerate(order):
+                if k < len(srt_out) and segs[groups[g][0]].get("speaker") == role:
+                    rsrt.append(srt_out[k])
+            rp = os.path.join(base, f"{stem}_声线{role}_时间轴.json")
+            with open(rp, "w", encoding="utf-8") as f:
+                json.dump({"duration": total, "speaker": role,
+                           "voice": role_voices.get(role),
+                           "segments": rsegs, "srt": rsrt},
+                          f, ensure_ascii=False, indent=2)
+            # 该角色纯音轨 wav + mp3（方便单独拿去换模型重配）
+            rwav = os.path.join(work, f"dub_{role}_48k.wav")
+            mux.write_wav(role_tracks[role], sr_out, rwav)
+            rmp3 = os.path.join(base, f"{stem}_声线{role}_试听.mp3")
+            try:
+                subprocess.run([ffmpeg, "-y", "-v", "error", "-i", rwav,
+                                "-codec:a", "libmp3lame", "-b:a", "192k", rmp3],
+                               check=True)
+            except Exception:
+                rmp3 = ""
+            export_paths["roles"][role] = {"timeline": rp, "mp3": rmp3, "wav": rwav}
+            log(f"     导出资线 {role}：{rp}")
 
     # 顺手导出试听 mp3
     try:
@@ -197,4 +304,6 @@ def run(cfg, log=print, progress=lambda pct, msg: None, cancel=lambda: False):
     ck(100, f"完成：{out}")
     return {"output": out, "wav": wav_path, "srt": srt_path, "mp3": mp3,
             "verify": verify, "segments": segs, "group_texts": group_texts,
-            "timeline": os.path.join(work, "timeline.json")}
+            "timeline": os.path.join(work, "timeline.json"),
+            "multi_voice": multi, "role_voices": role_voices,
+            "role_counts": role_counts, "role_exports": export_paths["roles"]}

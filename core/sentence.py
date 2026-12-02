@@ -32,7 +32,7 @@ def _han_len(t):
 
 
 def plan(segs, order, groups, sent_audios, sent_texts, engine, total, log=print,
-         max_adjust=0.15, min_gap=0.08, headroom=0.99):
+         max_adjust=0.15, min_gap=0.08, headroom=0.99, engines=None, global_next=None):
     """产出「句子连续块」列表，不再按段切波形。
 
     返回 (blocks, retune)：
@@ -41,6 +41,13 @@ def plan(segs, order, groups, sent_audios, sent_texts, engine, total, log=print,
                    "id": 块 id, "adjust_pct": 整句微调百分比}
       每个块在 align.build_track 里作为一个连续区间铺轨，块内不切、不补零。
       retune = 句子级微调记录（供报告/日志）。
+
+    多人模式参数（单人时不传，行为与原来完全一致）：
+      engines     : 长度=P 的列表，engines[k] 是第 k 句用的 TTS 引擎；
+                    微调重合成会用对应引擎（不同角色用不同音色/模型）。
+      global_next : 长度=P 的列表，global_next[k] 是「全局时间轴上第 k+1 句的
+                    起点秒」。多人分角色后 order 只含单角色，必须用全局值算
+                    avail，否则不同角色的句子会互相重叠。
     """
     P = len(order)
     blocks, retune = [], []
@@ -50,17 +57,22 @@ def plan(segs, order, groups, sent_audios, sent_texts, engine, total, log=print,
     for w, sr in sent_audios:
         trims.append((align.trim_silence(np.asarray(w, dtype=np.float32), sr), sr))
 
-    base_pct = float(getattr(engine, "base_pct", 0.0) or 0.0)
-
     for pos, g in enumerate(order):
         idxs = groups[g]
         st = float(segs[idxs[0]]["start"])
-        nxt = (float(segs[groups[order[pos + 1]][0]]["start"])
-               if pos + 1 < P else float(total))
+        if global_next is not None and pos < len(global_next):
+            nxt = float(global_next[pos])
+        else:
+            nxt = (float(segs[groups[order[pos + 1]][0]]["start"])
+                   if pos + 1 < P else float(total))
         # 可用时长：本句起点到下一句起点之间，留 min_gap 最小间隔。
         avail = max(0.3, nxt - st - min_gap)
         w, sr = trims[pos]
         native = len(w) / sr if sr else 0.0
+
+        # 本句对应的引擎（多人时每句可能不同）。
+        eng = engines[pos] if (engines is not None and pos < len(engines)) else engine
+        base_pct = float(getattr(eng, "base_pct", 0.0) or 0.0)
 
         # 整句统一微调一次（只加速方向；句内绝不变速）。
         adj = 0.0
@@ -69,7 +81,7 @@ def plan(segs, order, groups, sent_audios, sent_texts, engine, total, log=print,
         if adj >= 0.01:
             pct = base_pct + adj * 100.0
             try:
-                got = engine.resynth_many([(pos, pct)], sent_texts, tag="sent")
+                got = eng.resynth_many([(pos, pct)], sent_texts, tag="sent")
                 if pos in got:
                     w2, sr2 = got[pos]
                     trims[pos] = (align.trim_silence(np.asarray(w2, dtype=np.float32), sr2), sr2)

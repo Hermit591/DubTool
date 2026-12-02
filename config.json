@@ -40,5 +40,13 @@
   "aishell3_dir": "models/aishell3",
   "ffmpeg": "ffmpeg",
   "sample_rate": 48000,
-  "video_bitrate": "192k"
+  "video_bitrate": "192k",
+  "multi_voice": false,
+  "speaker_mode": "manual",
+  "speaker_voices": {
+    "A": "edge:zh-CN-YunxiNeural",
+    "B": "edge:zh-CN-XiaoxiaoNeural",
+    "C": "edge:zh-CN-YunjianNeural",
+    "D": "edge:zh-CN-XiaoyiNeural"
+  }
 }

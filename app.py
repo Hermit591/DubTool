@@ -113,6 +113,31 @@ class App(tk.Tk):
         self.pitch_lb = ttk.Label(r2, text="-2Hz", font=f, width=8); self.pitch_lb.pack(side="left")
         self.voice_cb.bind("<<ComboboxSelected>>", self._voice_changed)
 
+        # —— 多人配音（轮流对话，最多 4 个角色）——
+        r3 = ttk.Frame(g2); r3.pack(fill="x", pady=(8, 0))
+        self.multi_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r3, text="多人配音（轮流对话，分辨男女声/不同声线）",
+                        variable=self.multi_var, command=self._toggle_multi).pack(side="left")
+        ttk.Button(r3, text="自动识别声线（待接入）",
+                   command=self._auto_diarize).pack(side="left", padx=8)
+        self.multi_frame = ttk.Frame(g2)
+        self.role_vars = {}
+        self.role_cbs = {}
+        for role in ("A", "B", "C", "D"):
+            rr = ttk.Frame(self.multi_frame)
+            rr.pack(fill="x", pady=2)
+            ttk.Label(rr, text=f"  角色 {role}", font=fb, width=10).pack(side="left")
+            self.role_vars[role] = tk.StringVar()
+            cb = ttk.Combobox(rr, textvariable=self.role_vars[role], font=f,
+                              width=58, state="readonly")
+            cb.pack(side="left", fill="x", expand=True, padx=4)
+            self.role_cbs[role] = cb
+            ttk.Button(rr, text="试听", command=lambda rt=role: self._preview_role(rt)).pack(side="left")
+        ttk.Label(self.multi_frame,
+                  text="在台词里给每句加 [A]/[B]/[C]/[D] 前缀指定说话人；不标的归 A。"
+                       "每个角色可独立选音色、跨引擎。导出时会生成各自的 *_声线X_时间轴.json。",
+                  foreground="#888", font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(2, 0))
+
         # 3 台词
         g3 = ttk.LabelFrame(main, text=" 3 · 台词来源 ", padding=8)
         g3.pack(fill="both", pady=4)
@@ -131,7 +156,8 @@ class App(tk.Tk):
         ttk.Button(r1, text="选择…", command=self._pick_srt).pack(side="left")
         self.text = scrolledtext.ScrolledText(g3, height=6, font=f, wrap="word")
         self.text.pack(fill="both", expand=True, pady=(4, 0))
-        ttk.Label(g3, text="识别结果会回填到这里；「manual」模式下直接在这里编辑台词（每行一句）",
+        ttk.Label(g3, text="识别结果会回填到这里；「manual」模式下直接在这里编辑台词（每行一句）。"
+                  "多人模式下每行开头写 [A]/[B]/[C]/[D] 指定说话人；复用时间轴时也可在 JSON 每段加 speaker 字段。",
                   foreground="#888", font=("Microsoft YaHei UI", 9)).pack(anchor="w")
         r2 = ttk.Frame(g3); r2.pack(fill="x", pady=(4, 0))
         ttk.Label(r2, text="多音字读错？", font=f).pack(side="left")
@@ -261,6 +287,15 @@ class App(tk.Tk):
             pass
         self._show_rate(); self._show_pitch()
         self._reload_voices(c.get("voice") or voices.default_id())
+        # 多人角色配置
+        self.multi_var.set(bool(c.get("multi_voice", False)))
+        sv = c.get("speaker_voices") or {}
+        for role in ("A", "B", "C", "D"):
+            want = sv.get(role)
+            show = next((k for k, it in self.voice_map.items() if it["id"] == want), None)
+            if show:
+                self.role_vars[role].set(show)
+        self._toggle_multi()
         self._log(f"就绪。音色库：{len(voices.library())} 个（男/女，在线 + 本地离线）")
         self._log("提示：在线神经语音需联网；本地离线语音完全不联网。")
 
@@ -272,6 +307,9 @@ class App(tk.Tk):
                 vals.append(show)
                 self.voice_map[show] = it
         self.voice_cb["values"] = vals
+        for role in ("A", "B", "C", "D"):
+            if role in self.role_cbs:
+                self.role_cbs[role]["values"] = vals
         target = None
         for show, it in self.voice_map.items():
             if it["id"] == selected:
@@ -309,6 +347,13 @@ class App(tk.Tk):
             "edge_rate": f"{int(self.rate_var.get()):+d}%",
             "edge_pitch": f"{int(self.pitch_var.get()):+d}Hz",
             "voice": self.voice_map.get(self.voice_var.get(), {"id": voices.default_id()})["id"],
+            "multi_voice": bool(self.multi_var.get()),
+            "speaker_mode": c.get("speaker_mode", "manual"),
+            "speaker_voices": {
+                r: self.voice_map.get(self.role_vars[r].get(), {}).get("id")
+                   or voices.default_id()
+                for r in ("A", "B", "C", "D")
+            },
         })
         return voices.apply(c, c["voice"])
 
@@ -359,6 +404,42 @@ class App(tk.Tk):
                  f"  |  ID {it['id']}",
             foreground="#2a6fb0" if online else "#c0392b")
         self._show_rate(); self._show_pitch()
+
+    def _toggle_multi(self):
+        """勾选多人模式时展开角色音色面板。"""
+        if not hasattr(self, "multi_frame"):
+            return
+        if self.multi_var.get():
+            self.multi_frame.pack(fill="x", pady=(6, 0))
+            self.voice_info.config(
+                text="多人模式：下方每个角色独立选音色；单人音色（上方）仅在关闭多人时使用。",
+                foreground="#c0392b")
+        else:
+            self.multi_frame.pack_forget()
+
+    def _auto_diarize(self):
+        """自动声线路牌：当前未接入，明确提示，不静默降级。"""
+        from core import diarize
+        if not diarize.models_ready():
+            messagebox.showinfo(
+                "自动声线识别 · 待接入",
+                "自动识别声线尚未接入，目前请用手动标注：\n"
+                "在台词每行开头写 [A]/[B]/[C]/[D] 指定说话人。\n\n"
+                "给后续接手 AI 的完整路牌已写在：\n"
+                "core/diarize.py（文件头有 STEP 1~4 接入步骤与模型下载地址）。")
+            return
+        messagebox.showinfo("自动声线识别", "模型已就绪，请在时间轴里确认角色后重新生成。")
+
+    def _preview_role(self, role):
+        """试听某个角色的音色。"""
+        it = self.voice_map.get(self.role_vars[role].get())
+        if not it:
+            return
+        c = self._collect()
+        c["voice"] = it["id"]
+        c = voices.apply(c, it["id"])
+        self._log(f"正在试听角色 {role}（{it['label']}）…")
+        threading.Thread(target=self._preview_worker, args=(c, it), daemon=True).start()
 
     def _show_rate(self, *_):
         self.rate_lb.config(text=f"{int(self.rate_var.get()):+d}%")
@@ -465,6 +546,13 @@ class App(tk.Tk):
         v = r.get("verify", {})
         self._log(f"校验：视频 {v.get('duration_video')}s / 音轨 {v.get('duration_track')}s / "
                   f"漂移 {v.get('drift_ms')}ms，{v.get('segments')} 个窗口，异常 {v.get('bad_segments')}")
+        if r.get("multi_voice"):
+            rv = r.get("role_voices", {})
+            rc = r.get("role_counts", {})
+            self._log("多人分声线：" + "；".join(
+                f"{role}({rc.get(role, 0)}句)→{vid}" for role, vid in rv.items()))
+            for role, paths in (r.get("role_exports") or {}).items():
+                self._log(f"   声线 {role} 时间轴：{paths.get('timeline', '')}")
         self.status.config(text="完成")
         self.result = r
         messagebox.showinfo("完成", f"成品：\n{r.get('output')}\n\n"
